@@ -2110,7 +2110,7 @@ const AI_ACTION_TAG = {
 let TW_TOTAL = null;
 function twSheetTotals() {
   if (!TW_TOTAL || !TW_TOTAL.pnl) return null;
-  const base = TW_TOTAL.base || 0;   // 試算表損益率的分母（同步時由金額÷損益率反推）
+  const base = TW_TOTAL.base || (TW_TOTAL.pct ? Math.abs(TW_TOTAL.pnl / TW_TOTAL.pct * 100) : 0);   // 試算表損益率的分母（同步時由金額÷損益率反推）
   return { pnl: TW_TOTAL.pnl, pct: base ? TW_TOTAL.pnl / base * 100 : null };
 }
 
