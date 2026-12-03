@@ -29,13 +29,20 @@ export default {
       return new Response('host not allowed', { status: 403, headers: cors });
     }
 
-    const upstream = await fetch(target.toString(), {
-      headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json' },
-      cf: { cacheTtl: 300, cacheEverything: true },
-    });
+    let upstream;
+    try {
+      upstream = await fetch(target.toString(), {
+        headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json' },
+        // 只快取成功的回應；429／5xx 不快取，避免上游恢復後仍被卡住
+        cf: { cacheTtlByStatus: { '200-299': 300, '400-599': 0 }, cacheEverything: true },
+      });
+    } catch (e) {
+      return new Response('upstream fetch failed', { status: 502, headers: { ...cors, 'Cache-Control': 'no-store' } });
+    }
     return new Response(upstream.body, {
       status: upstream.status,
-      headers: { ...cors, 'Content-Type': upstream.headers.get('Content-Type') || 'application/json', 'Cache-Control': 'public, max-age=300' },
+      headers: { ...cors, 'Content-Type': upstream.headers.get('Content-Type') || 'application/json',
+                 'Cache-Control': upstream.ok ? 'public, max-age=300' : 'no-store' },
     });
   },
 };

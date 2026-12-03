@@ -1132,7 +1132,6 @@ const MORNING_ACTION = { '加碼':'加碼', '持有觀察':'持有', '持有':'�
 
 async function loadMorningReport(force = false) {
   if (!force && window._morningFetchedAt && Date.now() - window._morningFetchedAt < 15 * 60 * 1000) return MORNING_REPORT;
-  window._morningFetchedAt = Date.now();
   try {
     const r = await fetch('data/analysis.json?ts=' + Date.now(), { cache: 'no-store' });
     if (!r.ok) return MORNING_REPORT;
@@ -1149,6 +1148,7 @@ async function loadMorningReport(force = false) {
     });
     MORNING_REPORT = { ts, asOf: esc(d.asOf, 20), marketOutlook: esc(d.marketOutlook, 400),
       portfolioAssessment: esc(d.portfolioAssessment, 600), riskFlags: list(d.riskFlags), keyEvents: list(d.keyEvents), holdings };
+    window._morningFetchedAt = Date.now();   // 成功才記錄，失敗時下次切頁會再試
   } catch (e) { /* 檔案不存在、離線或非 GitHub Pages：維持原狀 */ }
   return MORNING_REPORT;
 }
@@ -2110,7 +2110,7 @@ const AI_ACTION_TAG = {
 let TW_TOTAL = null;
 function twSheetTotals() {
   if (!TW_TOTAL || !TW_TOTAL.pnl) return null;
-  const base = TW_TOTAL.pct ? Math.abs(TW_TOTAL.pnl / TW_TOTAL.pct * 100) : 0;
+  const base = TW_TOTAL.base || 0;   // 試算表損益率的分母（同步時由金額÷損益率反推）
   return { pnl: TW_TOTAL.pnl, pct: base ? TW_TOTAL.pnl / base * 100 : null };
 }
 
@@ -2399,7 +2399,10 @@ function reconcileHoldingAction(h, r) {
 
 // ─────── 持倉 inline AI 操作建議（全部一次跑，只顯示需操作的）───────
 function runHoldingsAnalysis(force = false) {
-  if (window._holdingsAnalysisPromise) return window._holdingsAnalysisPromise;
+  if (window._holdingsAnalysisPromise) {
+    // 已有分析在跑：一般呼叫共用結果；要求重新分析則等它跑完再重跑一次，避免被吞掉
+    return force ? window._holdingsAnalysisPromise.then(() => runHoldingsAnalysis(true)) : window._holdingsAnalysisPromise;
+  }
   window._holdingsAnalysisPromise = _runHoldingsAnalysis(force).finally(() => {
     window._holdingsAnalysisPromise = null;
     const hp = document.getElementById('holdingsAnalyzeStatus');
@@ -2433,7 +2436,6 @@ async function reanalyzeFromHoldings() {
 
 async function _runHoldingsAnalysis(force = false) {
   const apiKey = localStorage.getItem('inv_gemini_key');
-  if (!apiKey) return;
 
   const todayKey = new Date().toLocaleDateString('zh-TW');
   const today    = new Date().toLocaleDateString('zh-TW', { year:'numeric', month:'long', day:'numeric' });
@@ -2464,6 +2466,7 @@ async function _runHoldingsAnalysis(force = false) {
   const mr = buildMorningResults(allHoldings);
   const morningPrimary = !!mr;
   if (!force && mr) { renderMorningBox(); renderHoldingsAnalysis(mr.covered, mr.results, { source: '晨報' }); return; }
+  if (!apiKey) return; // 沒有 Groq 金鑰：只能用晨報（上面已處理），不跑即時 AI
 
   // 顯示 loading
   const sigEl = () => document.getElementById(morningPrimary ? 'liveAiBox' : 'home-action-signals');
@@ -4212,7 +4215,7 @@ ${techContext}
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
           body: JSON.stringify({
             model: 'openai/gpt-oss-20b',
-            max_tokens: 3000,
+            max_tokens: attempt === 0 ? 3000 : 6000,   // 重試時放寬，避免同樣被截斷
             temperature: 0.3,
             reasoning_effort: 'low',
             response_format: { type: 'json_object' },
@@ -4453,7 +4456,7 @@ async function refreshPrices() {
       s.rec = a.rec; s.reason = a.reason;
       twUpdated++;
     });
-    if (TW_TOTAL && twMvDelta) { TW_TOTAL.pnl = Math.round(TW_TOTAL.pnl + twMvDelta); try { localStorage.setItem('inv_tw_total', JSON.stringify(TW_TOTAL)); } catch(e) {} }
+    if (TW_TOTAL && twMvDelta) { TW_TOTAL.pnl = Math.round(TW_TOTAL.pnl + twMvDelta); if (TW_TOTAL.baseIsMv && TW_TOTAL.base) TW_TOTAL.base += twMvDelta; try { localStorage.setItem('inv_tw_total', JSON.stringify(TW_TOTAL)); } catch(e) {} }
     try { localStorage.setItem('inv_tw_hold', JSON.stringify(TW_HOLD)); } catch(e) {}
 
     const nasdaq = priceMap['QQQ'];
@@ -4665,7 +4668,8 @@ async function syncSheets() {
         const code = row[idx.code]?.trim();
         if (!code) {
           // 代號空白、但有未實現損益金額與損益率 → 這是試算表的合計列
-          if (!twTotal && idx.pnl >= 0 && idx.pct >= 0 && parseNum(row[idx.pnl]) && parseNum(row[idx.pct])) {
+          // 同樣的列可能有好幾列（小計等），取最後一列＝最下方的總計
+          if (idx.pnl >= 0 && idx.pct >= 0 && parseNum(row[idx.pnl]) && parseNum(row[idx.pct])) {
             twTotal = { pnl: parseNum(row[idx.pnl]), pct: parseNum(row[idx.pct]) };
           }
           return;
@@ -4689,6 +4693,12 @@ async function syncSheets() {
         const reason = sheetReason || advisor.reason;
         holdMap.set(code, { code, shares, avg, price, mv, cost, pnl, realizedPnl, pct, name: row[idx.name]?.trim() || code, rec, reason });
       });
+      if (twTotal) {
+        // 分母 = 金額÷損益率；若它其實是總市值（試算表常見做法），刷新股價時要跟著市值變動
+        twTotal.base = Math.abs(twTotal.pnl / twTotal.pct * 100);
+        const sumMv = [...holdMap.values()].reduce((a, h) => a + (h.mv || 0), 0);
+        twTotal.baseIsMv = sumMv > 0 && Math.abs(twTotal.base - sumMv) / sumMv < 0.02;
+      }
       TW_TOTAL = twTotal;
       try { localStorage.setItem('inv_tw_total', JSON.stringify(twTotal)); } catch(e) {}
       const newHold = [...holdMap.values()].filter(s => s.shares > 0);
